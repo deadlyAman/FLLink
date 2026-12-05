@@ -29,6 +29,7 @@ from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flpfile  # noqa: E402
+import tunnel  # noqa: E402
 
 PROTO = 1
 SCRIPT_PORT = 47801
@@ -324,6 +325,8 @@ class Core:
         self.script = None
         self.listener = None
         self.script_listener = None
+        self.tunnel = None
+        self.gproxy = None
         self.project = cfg.get("project") or None
         self.known = {}             # path -> (mtime_ns, size) we already know about
         self.routes = {}            # fid -> (targets [Conn], local bool)
@@ -400,6 +403,9 @@ class Core:
 
     def stop(self):
         self.running = False
+        for t in (self.tunnel, self.gproxy):
+            if t:
+                t.stop()
         for s in (self.listener, self.script_listener):
             if s:
                 try:
@@ -583,6 +589,9 @@ class Core:
         s.listen(8)
         self.listener = s
         self.log("Hosting on port %s  (LAN IPs: %s)" % (self.cfg["port"], ", ".join(local_ips()) or "?"))
+        if self.cfg.get("online") and self.running:
+            self.tunnel = tunnel.HostTunnel(int(self.cfg["port"]), self.log, self._on_invite)
+            self.tunnel.start()
         while self.running:
             try:
                 sock, addr = s.accept()
@@ -669,12 +678,22 @@ class Core:
             self._on_net(m)
 
     # ---- network: join
+    def _on_invite(self, url):
+        if url:
+            self.log("Online. Invite for your friend: %s  (copied to clipboard)" % url)
+        self.ui_q.put(("invite", url or ""))
+
     def _join_loop(self):
+        target = (self.cfg["host_ip"], int(self.cfg["port"]))
+        if tunnel.is_invite(self.cfg["host_ip"]):
+            self.gproxy = tunnel.GuestProxy(self.cfg["host_ip"], self.log)
+            target = ("127.0.0.1", self.gproxy.port)
+            self.log("Joining online via %s" % self.gproxy.host)
         while self.running:
             try:
-                sock = socket.create_connection((self.cfg["host_ip"], int(self.cfg["port"])), timeout=10)
+                sock = socket.create_connection(target, timeout=10)
             except OSError as e:
-                self.log("Connect to %s:%s failed (%s) - retrying in 5s" % (self.cfg["host_ip"], self.cfg["port"], e))
+                self.log("Connect to %s failed (%s) - retrying in 5s" % (self.cfg["host_ip"], e))
                 for _ in range(50):
                     if not self.running:
                         return
@@ -1246,6 +1265,7 @@ DEFAULTS = {
     "record_here": True,
     "push_takes": True,
     "auto_sync_arrangement": True,
+    "online": True,
     "script_port": SCRIPT_PORT + (int(PROFILE) - 1 if PROFILE.isdigit() else 0),
 }
 
@@ -1278,6 +1298,7 @@ OPTION_GROUPS = (
     ("PROJECT", (("auto_push", "Push project when I save (Ctrl+S)"),
                  ("auto_open", "Open incoming projects without asking"),
                  ("auto_save_struct", "Auto-save when channels / plugins change"))),
+    ("ONLINE", (("online", "Host online: invite link works from anywhere (free, no time limit)"),)),
     ("RECORDING", (("record_here", "Record on this PC when anyone hits record (artist)"),
                    ("push_takes", "Auto-save + push after each take"))),
 )
@@ -1355,11 +1376,21 @@ class HubPanel(ttk.Frame):
         r += 1
         self.ip_entry = ttk.Entry(f, textvariable=self.v["host_ip"])
         self.ip_entry.grid(row=r, column=1, sticky="ew", pady=4)
-        ttk.Label(f, text="Host IP", style="Muted.TLabel").grid(row=r, column=0, sticky="w", padx=(0, 12))
+        ttk.Label(f, text="Host IP / invite", style="Muted.TLabel").grid(row=r, column=0, sticky="w", padx=(0, 12))
         ttk.Label(f, text="Port", style="Muted.TLabel").grid(row=r, column=2, sticky="e", padx=(12, 8))
         ttk.Entry(f, textvariable=self.v["port"], width=7).grid(row=r, column=3, sticky="w")
         r += 1
         self._field(f, r, "Password", ttk.Entry(f, textvariable=self.v["password"], show="•"))
+        r += 1
+        self.invite = tk.StringVar(value="")
+        inv = ttk.Frame(f, style="Card.TFrame")
+        inv.columnconfigure(0, weight=1)
+        ttk.Entry(inv, textvariable=self.invite, state="readonly").grid(row=0, column=0, sticky="ew")
+        ttk.Button(inv, text="Copy", command=self._copy_invite).grid(row=0, column=1, padx=(8, 0))
+        self.inv_label = ttk.Label(f, text="Invite", style="Muted.TLabel")
+        self.inv_label.grid(row=r, column=0, sticky="w", pady=4, padx=(0, 12))
+        inv.grid(row=r, column=1, columnspan=3, sticky="ew", pady=4)
+        self.inv_row = inv
         r += 1
         ttk.Label(f, text="PROJECT", style="Section.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", pady=(16, 6))
         r += 1
@@ -1406,6 +1437,20 @@ class HubPanel(ttk.Frame):
 
     def _mode(self):
         self.ip_entry.configure(state="normal" if self.role.get() == "join" else "disabled")
+        for w in (self.inv_label, self.inv_row):
+            if self.role.get() == "host":
+                w.grid()
+            else:
+                w.grid_remove()
+        if not self.invite.get():
+            self.invite.set("press Start - the invite link appears here" if self.b["online"].get()
+                            else "turn on Options > Online to get an invite link")
+
+    def _copy_invite(self):
+        v = self.invite.get()
+        if v.startswith("https://"):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(v)
         self._header()
 
     def _collect(self):
@@ -1448,7 +1493,7 @@ class HubPanel(ttk.Frame):
             return
         self._collect()
         if self.cfg["role"] == "join" and not self.cfg["host_ip"]:
-            messagebox.showwarning("FLLink", "Enter the host's IP address.", parent=self.root)
+            messagebox.showwarning("FLLink", "Paste the host's invite link (or IP address).", parent=self.root)
             return
         wd = WORKDIR if self.profile == "1" else os.path.join(WORKDIR, "profile-" + re.sub(r"[^\w]", "", self.profile))
         cfg = dict(self.cfg, _log_path=self.log_path, _workdir=wd)
@@ -1533,6 +1578,10 @@ class HubPanel(ttk.Frame):
                     if data["project"] and data["project"] != self.project.get():
                         self.project.set(data["project"])
                         self.cfg["project"] = data["project"]
+                elif kind == "invite":
+                    self.invite.set(data or "reconnecting...")
+                    if data:
+                        self._copy_invite()
                 elif kind == "incoming" and self.core:
                     self._incoming(data)
         except queue.Empty:
