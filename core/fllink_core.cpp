@@ -732,7 +732,14 @@ static void startBridge() {
         logf("%s", ensureFlModules().c_str());
         logf("%s", enableIlmcp().c_str());
     }
-    std::string body = "    _fllink_src = bytes.fromhex('" + hexOf(dev) + "').decode('utf-8')\n"
+    // FL normally puts <FL>\Shared\Python\Lib on sys.path; when we start its Python ourselves it may not
+    std::string flLib;
+    { char exe[MAX_PATH] = {0}; GetModuleFileNameA(nullptr, exe, MAX_PATH); std::string s(exe); size_t k = s.find_last_of('\\');
+      if (k != std::string::npos) flLib = s.substr(0, k) + "\\Shared\\Python\\Lib"; }
+    std::string body = "    import sys as _fls\n"
+                       "    _flp = bytes.fromhex('" + hexOf(flLib) + "').decode('utf-8')\n"
+                       "    if _flp and _flp not in _fls.path: _fls.path.insert(0, _flp)\n"
+                       "    _fllink_src = bytes.fromhex('" + hexOf(dev) + "').decode('utf-8')\n"
                        "    exec(compile(bytes.fromhex('" + hexOf(br) + "').decode('utf-8'), 'bridge.py', 'exec'), globals())";
     std::string r = runPy(guarded(body));
     if (r.empty()) r = "(no result) " + runRaw("import sys as _s\n_fllink_out = 'interp mods: ' + ' '.join(k for k in ('channels','mixer','ilmcp') if k in _s.modules) + ' | fllink names: ' + ' '.join(k for k in globals() if k.startswith('_fllink'))\n");
