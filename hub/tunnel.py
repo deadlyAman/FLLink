@@ -392,7 +392,7 @@ class HostTunnel:
                     last = time.time()
             if not self.running:
                 return
-            self.log("Online: tunnel closed - reopening (invite will change)")
+            self.log("Online: tunnel closed - reopening (invite code stays the same)")
             self.on_url(None)
             url = None
 
@@ -503,7 +503,12 @@ class GuestProxy:
         host = self.host
         try:
             if self.code:                      # follow the host's current tunnel
-                host = resolve(self.code)
+                try:
+                    host = resolve(self.code)
+                except Exception as e:         # lookup service down: reuse the last address
+                    host = getattr(self, "_last", None)
+                    if not host:
+                        raise ConnectionError("invite lookup failed (%s)" % e)
                 if not host:
                     raise ConnectionError("host isn't online yet (code %s)" % self.code)
                 if host != getattr(self, "_last", None):
