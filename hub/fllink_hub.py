@@ -590,7 +590,7 @@ class Core:
         self.listener = s
         self.log("Hosting on port %s  (LAN IPs: %s)" % (self.cfg["port"], ", ".join(local_ips()) or "?"))
         if self.cfg.get("online") and self.running:
-            self.tunnel = tunnel.HostTunnel(int(self.cfg["port"]), self.log, self._on_invite)
+            self.tunnel = tunnel.HostTunnel(int(self.cfg["port"]), self.log, self._on_invite, self.cfg.get("invite_code"))
             self.tunnel.start()
         else:
             tunnel.stop_saved_tunnel()
@@ -681,16 +681,17 @@ class Core:
 
     # ---- network: join
     def _on_invite(self, url):
+        code = self.cfg.get("invite_code")
         if url:
-            self.log("Online. Invite for your friend: %s  (copied to clipboard)" % url)
-        self.ui_q.put(("invite", url or ""))
+            self.log("Online (%s). Invite code for your friend: %s  (copied; it never changes)" % (url, code or url))
+        self.ui_q.put(("invite", (code or url) if url else ""))
 
     def _join_loop(self):
         target = (self.cfg["host_ip"], int(self.cfg["port"]))
         if tunnel.is_invite(self.cfg["host_ip"]):
             self.gproxy = tunnel.GuestProxy(self.cfg["host_ip"], self.log)
             target = ("127.0.0.1", self.gproxy.port)
-            self.log("Joining online via %s" % self.gproxy.host)
+            self.log("Joining online via %s" % (self.gproxy.code or self.gproxy.host))
         while self.running:
             try:
                 sock = socket.create_connection(target, timeout=10)
@@ -1445,12 +1446,13 @@ class HubPanel(ttk.Frame):
             else:
                 w.grid_remove()
         if not self.invite.get():
-            self.invite.set("press Start - the invite link appears here" if self.b["online"].get()
+            self.invite.set((self.cfg.get("invite_code") or "press Start - your invite code appears here")
+                            if self.b["online"].get()
                             else "turn on Options > Online to get an invite link")
 
     def _copy_invite(self):
         v = self.invite.get()
-        if v.startswith("https://"):
+        if v.startswith("https://") or tunnel.is_code(v):
             self.root.clipboard_clear()
             self.root.clipboard_append(v)
         self._header()
@@ -1495,8 +1497,11 @@ class HubPanel(ttk.Frame):
             return
         self._collect()
         if self.cfg["role"] == "join" and not self.cfg["host_ip"]:
-            messagebox.showwarning("FLLink", "Paste the host's invite link (or IP address).", parent=self.root)
+            messagebox.showwarning("FLLink", "Paste the host's invite code (or IP address).", parent=self.root)
             return
+        if self.cfg["role"] == "host" and not self.cfg.get("invite_code"):
+            self.cfg["invite_code"] = tunnel.new_code()
+            save_cfg(self.cfg, self.cfg_path)
         wd = WORKDIR if self.profile == "1" else os.path.join(WORKDIR, "profile-" + re.sub(r"[^\w]", "", self.profile))
         cfg = dict(self.cfg, _log_path=self.log_path, _workdir=wd)
         self.core = Core(cfg, self.q)

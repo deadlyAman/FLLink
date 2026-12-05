@@ -27,9 +27,37 @@ URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 NO_WINDOW = 0x08000000
 
 
+CODE_RE = re.compile(r"^fl-[a-z0-9]{10,}$")
+NTFY = "https://ntfy.sh/fllink-"
+
+
+def is_code(s):
+    return bool(CODE_RE.match((s or "").strip().lower()))
+
+
+def new_code():
+    return "FL-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(12))
+
+
 def is_invite(s):
     s = (s or "").strip().lower()
-    return "trycloudflare.com" in s or s.startswith("https://") or s.startswith("wss://")
+    return is_code(s) or "trycloudflare.com" in s or s.startswith("https://") or s.startswith("wss://")
+
+
+def publish(code, url):
+    """Point the permanent invite code at the current tunnel address (free, no account)."""
+    req = urllib.request.Request(NTFY + code.lower(), data=url.encode(), method="POST",
+                                 headers={"User-Agent": "FLLink", "Title": "FLLink host"})
+    urllib.request.urlopen(req, timeout=15).read()
+
+
+def resolve(code):
+    """-> latest tunnel host for a code, or None."""
+    req = urllib.request.Request(NTFY + code.lower() + "/json?poll=1&since=latest", headers={"User-Agent": "FLLink"})
+    lines = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace").splitlines()
+    msgs = [json.loads(l).get("message", "") for l in lines if l.strip()]
+    msgs = [m for m in msgs if URL_RE.match(m)]
+    return invite_host(msgs[-1]) if msgs else None
 
 
 def invite_host(s):
@@ -211,8 +239,8 @@ class HostTunnel:
     """Keeps one cloudflared running across Hub restarts (same invite link until reboot).
     The WebSocket bridge listens on a fixed local port so a surviving tunnel finds the new Hub."""
 
-    def __init__(self, tcp_port, log, on_url):
-        self.tcp_port, self.log, self.on_url = tcp_port, log, on_url
+    def __init__(self, tcp_port, log, on_url, code=None):
+        self.tcp_port, self.log, self.on_url, self.code = tcp_port, log, on_url, code
         self.bridge_port = tcp_port - 10
         self.running = False
         self.srv = None
@@ -294,6 +322,30 @@ class HostTunnel:
         _save_state({"pid": p.pid, "url": url, "bridge": self.bridge_port})
         return p.pid, url
 
+    def _publish(self, url):
+        if not self.code:
+            return
+        for i in range(5):
+            try:
+                publish(self.code, url)
+                return
+            except Exception as e:
+                if i == 4:
+                    self.log("Online: couldn't publish invite code (%s) - share the link instead: %s" % (e, url))
+                time.sleep(3)
+
+    def _wait_dns(self, url):
+        """A brand-new tunnel name takes a few seconds to exist; announce it once it does."""
+        host = invite_host(url)
+        for _ in range(30):
+            if not self.running:
+                return
+            try:
+                socket.getaddrinfo(host, 443)
+                return
+            except OSError:
+                time.sleep(2)
+
     def _run(self):
         try:
             self._bridge_server()
@@ -329,9 +381,15 @@ class HostTunnel:
                     continue
                 delay = 3
             self.url = url
+            self._wait_dns(url)
+            self._publish(url)
             self.on_url(url)
+            last = time.time()
             while self.running and _alive(pid):
                 time.sleep(2)
+                if time.time() - last > 4 * 3600:     # ntfy keeps messages ~12 h; refresh
+                    self._publish(url)
+                    last = time.time()
             if not self.running:
                 return
             self.log("Online: tunnel closed - reopening (invite will change)")
@@ -419,7 +477,8 @@ def ws_connect(host, timeout=15):
 class GuestProxy:
     """Local 127.0.0.1:<port> that tunnels each connection to the host's invite."""
     def __init__(self, invite, log):
-        self.host = invite_host(invite)
+        self.code = invite.strip() if is_code(invite) else None
+        self.host = None if self.code else invite_host(invite)
         self.log = log
         self.running = True
         self.srv = socket.socket()
@@ -441,10 +500,18 @@ class GuestProxy:
             threading.Thread(target=self._handle, args=(c,), daemon=True).start()
 
     def _handle(self, c):
+        host = self.host
         try:
-            ws, rest = ws_connect(self.host)
-        except (OSError, ConnectionError, ssl.SSLError) as e:
-            self.log("Online: can't reach %s (%s)" % (self.host, e))
+            if self.code:                      # follow the host's current tunnel
+                host = resolve(self.code)
+                if not host:
+                    raise ConnectionError("host isn't online yet (code %s)" % self.code)
+                if host != getattr(self, "_last", None):
+                    self.log("Online: %s -> %s" % (self.code, host))
+                    self._last = host
+            ws, rest = ws_connect(host)
+        except Exception as e:
+            self.log("Online: can't reach host (%s)" % e)
             _close(c)
             return
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

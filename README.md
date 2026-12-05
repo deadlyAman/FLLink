@@ -10,13 +10,13 @@ Nothing in FL Studio's settings is changed: FLLink runs inside FL by being loade
 1. Run `Install.bat` (creates the Start menu folder "FLLink").
 2. Start FL Studio with **FL Studio (FLLink)** - plain FL64.exe runs without FLLink.
 3. Open **FLLink Hub**.
-   - Artist / host: *Host a session*, set a password, **Start**. An **Invite** link
-     (`https://....trycloudflare.com`) appears and is copied to the clipboard - send it to your friend.
+   - Artist / host: *Host a session*, set a password, **Start**. An **Invite code**
+     (`FL-xxxxxxxxxxxx`) appears and is copied to the clipboard - send it to your friend once; it never changes.
      Works from anywhere (free Cloudflare tunnel, no account, no port forwarding). First start downloads
      the tunnel tool once (~60 MB, `%APPDATA%\FLLink`). Turn off in *Options > Online* for LAN only.
-   - Engineer / guest: *Join a session*, paste the invite link (or a LAN IP) + password, **Start**.
-   - The tunnel keeps running when the Hub is closed, so the link stays the same until the PC reboots.
-     Turning *Online* off closes it.
+   - Engineer / guest: *Join a session*, paste the invite code (or a LAN IP) + password, **Start**.
+   - The code always finds the host's current tunnel (looked up via ntfy.sh), across Hub restarts and reboots.
+     The tunnel keeps running when the Hub is closed; turning *Online* off closes it.
 4. Host: save the project once (Ctrl+Shift+S). The Hub's *Project* chip turns green.
 
 ## What syncs

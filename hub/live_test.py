@@ -17,11 +17,12 @@ got={}; ev=threading.Event()
 def on_url(u):
     print("URL", u, flush=True)
     if u: got["u"]=u; ev.set()
-h=tunnel.HostTunnel(lp, lambda m: print(m, flush=True), on_url); h.bridge_port=47779; h.start()
+code=tunnel.new_code(); print("code", code)
+h=tunnel.HostTunnel(lp, lambda m: print(m, flush=True), on_url, code); h.bridge_port=47779; h.start()
 ok=False
 try:
     if not ev.wait(180): raise SystemExit("FAIL: no invite link")
-    g=tunnel.GuestProxy(got["u"], lambda m: print("guest:", m, flush=True))
+    g=tunnel.GuestProxy(code, lambda m: print("guest:", m, flush=True))
     for attempt in range(12):
         try:
             c=socket.create_connection(("127.0.0.1",g.port),timeout=30)
