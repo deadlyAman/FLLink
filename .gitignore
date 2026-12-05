@@ -1,0 +1,12 @@
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.log
+__pycache__/
+core/eval*
+core/open-*
+fl_script/
+build/
+dist/

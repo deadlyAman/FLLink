@@ -1,0 +1,5 @@
+FLLink requirements
+- Windows 10/11 x64
+- FL Studio 2026 (26.1.x) - start it with "FL Studio (FLLink)" from the Start menu
+- Both PCs reachable over TCP port 47800 (LAN, port forward, or a VPN like Tailscale/ZeroTier)
+- Optional, for live audio monitoring between artist and engineer: SonoBus (free)
