@@ -7,6 +7,8 @@ Hub's normal TCP port. Guest: a local TCP proxy pipes the Hub's normal connectio
 a WebSocket to that https address. Only the host needs cloudflared.
 """
 import base64
+import ctypes
+import json
 import hashlib
 import os
 import re
@@ -206,10 +208,13 @@ def _cloudflared_path(log):
 
 
 class HostTunnel:
+    """Keeps one cloudflared running across Hub restarts (same invite link until reboot).
+    The WebSocket bridge listens on a fixed local port so a surviving tunnel finds the new Hub."""
+
     def __init__(self, tcp_port, log, on_url):
         self.tcp_port, self.log, self.on_url = tcp_port, log, on_url
+        self.bridge_port = tcp_port - 10
         self.running = False
-        self.proc = None
         self.srv = None
         self.url = None
 
@@ -218,21 +223,23 @@ class HostTunnel:
         threading.Thread(target=self._run, daemon=True).start()
 
     def stop(self):
+        """Hub stopped: close the bridge; the tunnel stays up so the link survives a restart."""
         self.running = False
         _close(self.srv)
-        if self.proc:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
 
     def _bridge_server(self):
         s = socket.socket()
-        s.bind(("127.0.0.1", 0))
+        for _ in range(20):
+            try:
+                s.bind(("127.0.0.1", self.bridge_port))
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise OSError("local port %d busy" % self.bridge_port)
         s.listen(16)
         self.srv = s
         threading.Thread(target=self._accept, args=(s,), daemon=True).start()
-        return s.getsockname()[1]
 
     def _accept(self, s):
         while self.running:
@@ -263,42 +270,128 @@ class HostTunnel:
             return
         _pipe_ws(_Prefixed(c, rest), c, tcp, False, lambda: self.running)
 
+    def _spawn(self, exe):
+        logf = os.path.join(APPDIR, "cloudflared.log")
+        out = open(logf, "wb")
+        p = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:%d" % self.bridge_port],
+                             stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             creationflags=NO_WINDOW | 0x00000200)      # + CREATE_NEW_PROCESS_GROUP
+        out.close()
+        url, t0 = None, time.time()
+        while self.running and time.time() - t0 < 60 and _alive(p.pid):
+            try:
+                m = [u for u in URL_RE.findall(open(logf, encoding="utf-8", errors="replace").read())
+                     if "api.trycloudflare.com" not in u]
+            except OSError:
+                m = []
+            if m:
+                url = m[0]
+                break
+            time.sleep(0.5)
+        if not url:
+            _kill(p.pid)
+            return None, None
+        _save_state({"pid": p.pid, "url": url, "bridge": self.bridge_port})
+        return p.pid, url
+
     def _run(self):
         try:
-            exe = _cloudflared_path(self.log)
-        except Exception as e:
-            self.log("Online: couldn't get the Cloudflare tunnel (%s). LAN / IP still works." % e)
+            self._bridge_server()
+        except OSError as e:
+            self.log("Online: %s" % e)
             return
-        port = self._bridge_server()
+        st = _load_state()
+        pid, url = st.get("pid"), st.get("url")
+        exe = None
+        if pid and url and st.get("bridge") == self.bridge_port and _alive(pid, "cloudflared"):
+            self.log("Online: tunnel still up from last time - same invite link")
+        else:
+            if pid and _alive(pid, "cloudflared"):
+                _kill(pid)
+            pid = url = None
         delay = 3
         while self.running:
-            self.url = None
-            try:
-                self.proc = subprocess.Popen(
-                    [exe, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:%d" % port],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                    creationflags=NO_WINDOW)
-            except OSError as e:
-                self.log("Online: tunnel failed to start (%s)" % e)
-                return
-            self.log("Online: opening tunnel...")
-            started = time.time()
-            for raw in self.proc.stdout:
-                line = raw.decode("utf-8", "replace")
-                m = URL_RE.search(line)
-                if m and not self.url and "api.trycloudflare.com" not in m.group(0):
-                    self.url = m.group(0)
-                    self.on_url(self.url)
-                    delay = 3
-            self.proc.wait()
-            if not self.running:
-                break
-            if time.time() - started > 60:
+            if not url:
+                if not exe:
+                    try:
+                        exe = _cloudflared_path(self.log)
+                    except Exception as e:
+                        self.log("Online: couldn't get the Cloudflare tunnel (%s). LAN / IP still works." % e)
+                        return
+                self.log("Online: opening tunnel...")
+                pid, url = self._spawn(exe)
+                if not url:
+                    if not self.running:
+                        return
+                    self.log("Online: tunnel didn't open - retrying in %d s" % delay)
+                    time.sleep(delay)
+                    delay = min(delay * 2, 60)
+                    continue
                 delay = 3
-            self.log("Online: tunnel closed - reopening in %d s (invite will change)" % delay)
+            self.url = url
+            self.on_url(url)
+            while self.running and _alive(pid):
+                time.sleep(2)
+            if not self.running:
+                return
+            self.log("Online: tunnel closed - reopening (invite will change)")
             self.on_url(None)
-            time.sleep(delay)
-            delay = min(delay * 2, 60)
+            url = None
+
+
+APPDIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FLLink")
+STATE = os.path.join(APPDIR, "tunnel.json")
+
+
+def _load_state():
+    try:
+        return json.load(open(STATE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(d):
+    os.makedirs(APPDIR, exist_ok=True)
+    json.dump(d, open(STATE, "w", encoding="utf-8"))
+
+
+def _alive(pid, name=None):
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, int(pid))          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:   # STILL_ACTIVE
+            return False
+        if name:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.c_ulong(1024)
+            if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                return False
+            return name.lower() in os.path.basename(buf.value).lower()
+        return True
+    finally:
+        k.CloseHandle(h)
+
+
+def _kill(pid):
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x0001, False, int(pid))          # PROCESS_TERMINATE
+    if h:
+        k.TerminateProcess(h, 0)
+        k.CloseHandle(h)
+
+
+def stop_saved_tunnel():
+    """Online turned off: close a tunnel left running by an earlier Hub."""
+    st = _load_state()
+    if st.get("pid") and _alive(st["pid"], "cloudflared"):
+        _kill(st["pid"])
+    try:
+        os.remove(STATE)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- guest side

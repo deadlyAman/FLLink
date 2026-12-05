@@ -15,7 +15,8 @@ Nothing in FL Studio's settings is changed: FLLink runs inside FL by being loade
      Works from anywhere (free Cloudflare tunnel, no account, no port forwarding). First start downloads
      the tunnel tool once (~60 MB, `%APPDATA%\FLLink`). Turn off in *Options > Online* for LAN only.
    - Engineer / guest: *Join a session*, paste the invite link (or a LAN IP) + password, **Start**.
-   - The link changes when the host restarts the Hub - send the new one.
+   - The tunnel keeps running when the Hub is closed, so the link stays the same until the PC reboots.
+     Turning *Online* off closes it.
 4. Host: save the project once (Ctrl+Shift+S). The Hub's *Project* chip turns green.
 
 ## What syncs

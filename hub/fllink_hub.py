@@ -592,6 +592,8 @@ class Core:
         if self.cfg.get("online") and self.running:
             self.tunnel = tunnel.HostTunnel(int(self.cfg["port"]), self.log, self._on_invite)
             self.tunnel.start()
+        else:
+            tunnel.stop_saved_tunnel()
         while self.running:
             try:
                 sock, addr = s.accept()
